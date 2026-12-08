@@ -46,10 +46,10 @@ Roofline 由芯片两个物理上限组成：
 2. **存储屋顶（斜线）**：存储带宽约束下可持续的最大运算率。
 
 ```mermaid
-XYChart
+xychart-beta
     title "The Roofline Model"
     x-axis "Arithmetic Intensity (Operations/Byte)" 1 --> 100
-    y-axis "Performance (Operations/Sec)" 1 --> 100
+    y-axis "Performance (Operations/Sec)" 0 --> 100
     line [10, 20, 30, 40, 50, 50, 50, 50, 50]
 ```
 
