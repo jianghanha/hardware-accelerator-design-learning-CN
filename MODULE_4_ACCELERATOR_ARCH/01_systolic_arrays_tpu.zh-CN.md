@@ -1,5 +1,6 @@
 # 脉动阵列与 Google TPU
 
+
 > **学习目标**
 > - 理解脉动阵列的基本概念及数据如何逐拍流过
 > - 在二维处理单元（PE）网格中动态跟踪矩阵乘法
@@ -50,7 +51,7 @@ flowchart TD
 
 脉动阵列 PE 通常很简单。经典矩阵乘法阵列中只做一件基本工作：**乘加（MAC）**。
 
-标准 PE 有：
+本章采用输入向右、部分和向下传递的权重驻留 PE：
 - `Weight (W)`：本地保存的权重
 - `Input (X)`：从左到达，参与乘法后向右传递
 - `Partial Sum (Y)`：从上到达，与乘积相加后向下传递
@@ -88,8 +89,19 @@ flowchart TD
 跟踪 3×3 阵列计算 `Y = W × X`：W 为 3×3，X 是连续的 3×1 向量流。
 
 对于**权重驻留**阵列：
-1. 预加载 W，`PE(i,j)` 保存 `W(i,j)`。
+1. **按转置布局预加载权重**：物理 `PE(r,c)` 保存数学矩阵中的 `W(c,r)`，即阵列实际保存 `Wᵀ`。这里 r 是物理行，c 是物理列；W 的一行必须放在阵列的一列，才能沿列累加得到一个输出。
 2. 输入需以**错位**形式送入，保证对齐。
+
+```text
+数学权重 W：                 PE 内实际保存的权重 Wᵀ：
+W₁₁  W₁₂  W₁₃               W₁₁  W₂₁  W₃₁
+W₂₁  W₂₂  W₂₃               W₁₂  W₂₂  W₃₂
+W₃₁  W₃₂  W₃₃               W₁₃  W₂₃  W₃₃
+                               ↓    ↓    ↓
+                              y₁   y₂   y₃
+```
+
+**转置的是权重在硬件里的摆放方式，数学目标仍然是 `Y = W × X`。**这不是所有脉动阵列都必须采用的布局，而是本章数据流方向与列向量记法共同决定的映射。
 
 ### 错位要求
 
@@ -115,27 +127,37 @@ flowchart TD
     
     subgraph Cycle 1
         X1["x₁"] --> PE11["PE₁₁(W₁₁)"]
-        PE11 --> |"y₁ = x₁W₁₁"| PE21["PE₂₁(W₂₁)"]
+        PE11 --> |"部分和 x₁W₁₁（下一周期到达）"| PE21["PE₂₁ 保存 W₁₂"]
         style PE11 fill:#4CAF50,color:#fff
         style X1 fill:#4CAF50,color:#fff
     end
 ```
 
-**周期 1**：`x₁` 进入 `PE₁₁`，结果 `x₁W₁₁` 向下发送。
+以下假设权重已加载、每个 PE 每周期完成一次乘加，上方边界部分和为 0。输入与部分和经寄存器传递，在下一周期到达邻居；表述中的“周期 t 输出”指周期 t 结束时结果就绪。
+
+**周期 1**：`x₁` 进入保存 `W₁₁` 的 `PE₁₁`，计算部分和 `x₁W₁₁`。周期结束后，输入向右、部分和向下发送。
 
 **周期 2**：
 - `x₁` 向右到 `PE₁₂`
 - 部分和 `x₁W₁₁` 到 `PE₂₁`
 - **关键是** `x₂` 恰好也此时进入 `PE₂₁`
-- `PE₂₁` 计算 `x₂W₂₁ + x₁W₁₁`
+- `PE₂₁` 保存的是 **`W₁₂`**，计算 `x₂W₁₂ + x₁W₁₁`
+- 同时，`PE₁₂` 保存 `W₂₁`，计算第二个输出的首项 `x₁W₂₁`
 
 **周期 3**：
 - `x₁` 向右到 `PE₁₃`
 - `x₂` 向右到 `PE₂₂`
 - `x₃` 进入 `PE₃₁`
-- `PE₃₁` 计算 `x₃W₃₁ + (x₂W₂₁+x₁W₁₁)`，把完整和 `y₁` 送出阵列
+- `PE₃₁` 保存 **`W₁₃`**，计算 `x₃W₁₃ + (x₂W₁₂+x₁W₁₁)`，得到完整的 `y₁`
+- 同时，`PE₂₂` 计算 `x₂W₂₂ + x₁W₂₁`；`PE₁₃` 计算 `x₁W₃₁`
 
-计算 3×3 矩阵乘 3×3 矩阵，排空全部结果需要 **`3N - 2`** 周期。流水线填满后，可用 100% 硬件利用率处理大规模数据。
+**周期 4**：`PE₃₂` 计算 `x₃W₂₃ + x₂W₂₂ + x₁W₂₁`，输出 `y₂`；第三列仍在累加。
+
+**周期 5**：`PE₃₃` 计算 `x₃W₃₃ + x₂W₃₂ + x₁W₃₁`，输出 `y₃`。
+
+因此，**一个 3×1 向量的首个输出在周期 3 就绪，全部输出在周期 5 就绪**。若 X 包含 B 个列向量，每周期开始送入下一个向量，N×N 阵列完成全部输出需要 **`B + 2N - 2`** 周期。只有 B=N，即两个 N×N 矩阵相乘时，才简化为 **`3N - 2`**；3×3 情况为 7 周期。
+
+上述时间不计权重预加载、换块及存储停顿。足够长的连续输入流在填满后的稳定阶段可以达到每个 PE 每周期一次 MAC；包含启动和排空的整段任务并非 100% 利用率。
 
 ### 代码示例：模拟脉动数据错位
 
@@ -143,30 +165,50 @@ flowchart TD
 import numpy as np
 
 def systolic_matmul(W, X):
-    """Simulate weight-stationary systolic array multiplication."""
-    N = W.shape[0]
-    # Output accumulator
-    Y = np.zeros((N, X.shape[1]))
-    
-    # Total cycles needed: 2N - 1 for first result, then pipeline drains
-    total_cycles = 2 * N - 1 + X.shape[1] - 1
-    
-    for cycle in range(total_cycles):
-        for row in range(N):
-            for col in range(N):
-                # Skewing: input at row r arrives (r) cycles late
-                # Output at col c drains (c) cycles late
-                input_idx = cycle - row - col
-                if 0 <= input_idx < X.shape[1]:
-                    Y[row, input_idx] += W[row, col] * X[col, input_idx]
+    """逐周期模拟 Y=WX：W 为非空 N×N，X 为 N×B，采用浮点教学模型。"""
+    W = np.asarray(W, dtype=float)
+    X = np.asarray(X, dtype=float)
+    if W.ndim != 2 or W.shape[0] == 0 or W.shape[0] != W.shape[1]:
+        raise ValueError("W 必须是非空方阵")
+    if X.ndim != 2 or X.shape[0] != W.shape[1] or X.shape[1] == 0:
+        raise ValueError("X 必须是 N×B 矩阵，且 B 至少为 1")
+
+    size = W.shape[0]
+    batch = X.shape[1]
+    pe_weights = W.T.copy()  # 物理 PE[row, col] 保存 W[col, row]
+    inputs = np.zeros((size, size))
+    partial_sums = np.zeros((size, size))
+    Y = np.zeros((size, batch))
+
+    for cycle in range(batch + 2 * size - 2):
+        # 先读取上一周期寄存器，输入右移、部分和下移。
+        next_inputs = np.zeros_like(inputs)
+        next_inputs[:, 1:] = inputs[:, :-1]
+        for row in range(size):
+            vector_index = cycle - row  # 第 row 行输入错开 row 周期
+            if 0 <= vector_index < batch:
+                next_inputs[row, 0] = X[row, vector_index]
+
+        sums_from_above = np.zeros_like(partial_sums)
+        sums_from_above[1:, :] = partial_sums[:-1, :]
+        next_sums = next_inputs * pe_weights + sums_from_above
+
+        # 底行第 col 列给出第 col 个输出；不同列就绪时间不同。
+        for col in range(size):
+            vector_index = cycle - (size - 1) - col
+            if 0 <= vector_index < batch:
+                Y[col, vector_index] = next_sums[-1, col]
+
+        inputs = next_inputs
+        partial_sums = next_sums
     return Y
 
-# Test: 3x3 weight matrix, 3x1 input vector
+# 数学权重保持原样，函数内部负责按转置布局加载。
 W = np.array([[1, 2, 3], [4, 5, 6], [7, 8, 9]])
 X = np.array([[1], [2], [3]])
 print("Systolic result:", systolic_matmul(W, X).flatten())
 print("NumPy verify:  ", (W @ X).flatten())
-# Both output: [14. 32. 50.]
+# 两者均输出 [14. 32. 50.]；模拟用 5 周期，不含权重加载。
 ```
 
 ---
@@ -223,7 +265,7 @@ flowchart TD
 
 若每 MAC 都从片外 DRAM 读取新权重和数据，需要约 **184 TB/s** 带宽！
 
-由于采用大型脉动阵列，激活流过权重时，每个权重系统性复用 256 次。这一复用率使需求降至现实可承受范围，其余压力由 24 MB SRAM 缓冲。
+权重驻留使同一权重块可以连续处理多组输入。例如，固定一块权重并连续输入 256 个向量，每个权重就可复用 256 次；这一次数取决于输入组数，而不是由 256×256 阵列尺寸自动保证。输入还可沿行传递，在不同 PE 之间复用。配合片上缓冲，这些机制可减少片外数据读取。
 
 ---
 
@@ -237,38 +279,36 @@ $$ W = \begin{bmatrix} 2 & 3 \\ 4 & 5 \end{bmatrix} $$
 **输入向量 X：**
 $$ X = \begin{bmatrix} 1 \\ 1 \end{bmatrix} $$
 
-**步骤 1：预加载权重**
-- $PE_{11}=2, PE_{12}=3$
-- $PE_{21}=4, PE_{22}=5$
+**步骤 1：按转置布局预加载权重**
+
+数学矩阵 W 不变，但阵列各 PE 保存的是 Wᵀ：
+
+$$ W^T = \begin{bmatrix} 2 & 4 \\ 3 & 5 \end{bmatrix} $$
+
+- 第一物理行：$PE_{11}=W_{11}=2,\ PE_{12}=W_{21}=4$。
+- 第二物理行：$PE_{21}=W_{12}=3,\ PE_{22}=W_{22}=5$。
+- 第一列负责输出 $y_1$，第二列负责输出 $y_2$。
 
 **步骤 2：错位输入**
-- $x_1=1$ 在**周期 1**进入 $PE_{11}$。
-- $x_2=1$ 在**周期 2**进入 $PE_{21}$，延迟 1 周期。
+- $x_1=1$ 在**周期 1**从左侧进入 $PE_{11}$，随后向右传到 $PE_{12}$。
+- $x_2=1$ 在**周期 2**从左侧进入 $PE_{21}$，随后向右传到 $PE_{22}$。
+- 上方边界输入部分和 0；权重始终留在各自 PE 内。
 
 **步骤 3：跟踪周期**
 
-| 周期 | 活动 PE | 操作 | 局部和（$Y_{out}$） |
-|:------|:----------|:----------|:---------------------|
-| 1 | $PE_{11}$ | $1\times2+0$ | $2$，向下移动 |
-| 2 | $PE_{12}$ | $1\times3+0$ | $3$，向右移动 |
-| 2 | $PE_{21}$ | $1\times4+2$ | **$6$**，输出 $y_1$ |
-| 3 | $PE_{22}$ | $1\times5+3$ | **$8$**，输出 $y_2$ |
+| 周期 | 活动 PE | 本地权重 | 操作 | 周期结束的结果 |
+|:------|:----------|:----------|:----------|:---------------------|
+| 1 | $PE_{11}$ | $W_{11}=2$ | $x_1\times2+0=1\times2$ | 部分和 2，下一周期送到 $PE_{21}$ |
+| 2 | $PE_{12}$ | $W_{21}=4$ | $x_1\times4+0=1\times4$ | 部分和 4，下一周期送到 $PE_{22}$ |
+| 2 | $PE_{21}$ | $W_{12}=3$ | $x_2\times3+2=1\times3+2$ | **$y_1=5$，第一列输出** |
+| 3 | $PE_{22}$ | $W_{22}=5$ | $x_2\times5+4=1\times5+4$ | **$y_2=9$，第二列输出** |
 
 **结果检查：**
-$$ \begin{bmatrix} 2 & 3 \\ 4 & 5 \end{bmatrix}\times\begin{bmatrix}1\\1\end{bmatrix}=\begin{bmatrix}(2)(1)+(3)(1)\\(4)(1)+(5)(1)\end{bmatrix}=\begin{bmatrix}5\\9\end{bmatrix} $$
+$$ Y = WX = \begin{bmatrix} 2 & 3 \\ 4 & 5 \end{bmatrix}\begin{bmatrix}1\\1\end{bmatrix}=\begin{bmatrix}2\times1+3\times1\\4\times1+5\times1\end{bmatrix}=\begin{bmatrix}5\\9\end{bmatrix} $$
 
-*等等！*为什么得到 6 和 8？
-权重驻留阵列中，部分和**垂直**移动，输入**水平**移动。
-在上述跟踪中：
-- 首个输出实际应为 $y_1=(W_{11}x_1+W_{12}x_2)=5$。
-- 跟踪表却为 $y_1=(W_{11}x_1+W_{21}x_2)$。这是脉动映射常见混淆：网格的物理朝向（行或列驻留）决定输入位置。
-- Google TPU v1 输入从左侧按行进入，部分和按列向下移动。原文据此称 $PE_{11}$、$PE_{12}$ 计算权重第一行的部分结果。
+第一列从上到下累加 W 的第一行，得到 5；第二列累加 W 的第二行，得到 9。**数学上按行求点积，硬件中按列累加，所以先把 W 的每一行摆成阵列的一列。**
 
-**原文所谓正确 TPU 映射：**
-- **周期 1**：$x_1=1$ 进入 $PE_{11}$，结果 2 下移至 $PE_{21}$。
-- **周期 2**：$x_2=1$ 进入 $PE_{12}$，结果 3 下移至 $PE_{22}$。
-- **周期 2**：从 $PE_{11}$ 传来的 $x_1=1$ 进入 $PE_{12}$？不，WS 中 $x_1$ 向右撞上下一列！
-- 完整和 $y_1=x_1W_{11}+x_2W_{12}$，在输入 x 向量时实际上应在 TPU 第一列累加。
+若不转置、直接把 W 原样放入该阵列，会得到 $W^TX=[6,8]^T$，那是另一个运算，并非本例要求的 $WX$。这里无需改变输入向右、部分和向下的数据流方向。
 
 ---
 
@@ -316,8 +356,8 @@ $$ \begin{bmatrix} 2 & 3 \\ 4 & 5 \end{bmatrix}\times\begin{bmatrix}1\\1\end{bma
 
 **(a)** 公式：
 - 数据从 `PE(1,1)` 传至 `PE(N,N)`
-- 水平 N 步、垂直 N 步，但 `PE(1,1)` 在周期 1 工作
-- 首个完整元素延迟 **`2N - 1` 周期**
+- 首个向量的第 N 个分量在周期 N 进入底行第一列，再向右经过 N−1 次传递，到达 `PE(N,N)`
+- `PE(N,N)` 的首个完整结果在 **`2N - 1` 周期**结束时就绪；整个阵列的首个输出在底行第一列，于周期 N 结束时就绪
 
 **(b)** 计算：
 - N=128，延迟 2×128−1 = **255 周期**
@@ -327,7 +367,7 @@ $$ \begin{bmatrix} 2 & 3 \\ 4 & 5 \end{bmatrix}\times\begin{bmatrix}1\\1\end{bma
 
 ---
 
-译注：原文第 3、5 节存在权重朝向和矩阵转置混淆。“正确 TPU 映射”段也未消除矛盾，此处完整保留其论述供对照。若输入沿行向右、部分和沿列向下，且 PE(i,j) 直接存 W(i,j)，输出是 W 的列点积，即 $W^T x$；要计算 $Wx$，应转置权重的物理摆放或改变流向。示例中的 [6,8] 正是 $W^T[1,1]^T$，而 [5,9] 才是 $W[1,1]^T$。周期公式依赖具体映射、输入长度与计时约定；代码是累加式数学模拟，未逐寄存器模拟数据流。带宽换算亦需统一一次 MAC 算两次操作的口径。
+修订说明：原文第 3、5 节混淆了数学权重与物理布局。本中文版已统一为 Y=WX、PE(r,c) 保存 W(c,r)，并同步修正逐周期示例、图示和代码。模拟逐周期传递相邻 PE 的输入与部分和，使用浮点数说明映射，不模拟真实芯片的定点溢出、饱和或存储停顿。转置布局由本章约定决定，不表示所有 TPU 实现都必须执行一次独立的转置操作。
 
 [← 上一模块](../MODULE_3_NN_COMPUTATIONS/README.zh-CN.md) | [下一章：数据流分类 →](02_dataflow_taxonomies.zh-CN.md)
 
